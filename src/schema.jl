@@ -56,7 +56,8 @@ nonnothing(T) = T isa Union ? Base.typesplit(T, Nothing) : T
 The JSON Schema of a value of Julia type `T` as JSON.jl reads and writes it.
 Struct fields become object properties, under their field names, described by
 their field docstrings; a field without a default is required.
-`Union{T,Nothing}` accepts `null`. A `DateTime` is documented as
+`Union{T,Nothing}` accepts `null`. A `DateTime`, or any other `Dates.AbstractDateTime`
+such as a `Timestamp`, is documented as
 `format: date-time`, which includes a time zone offset, so serialize it with one
 (JSON.jl writes none by default). With a `refs` dictionary, named structs are
 emitted once under `refs` and referenced as `#/components/schemas/Name` (for
@@ -81,7 +82,7 @@ function schema(@nospecialize(T); refs::Union{Nothing,Dict{String,Any}} = nothin
     T <: Integer && return Dict{String,Any}("type" => "integer")
     T <: Real && return Dict{String,Any}("type" => "number")
     T === Date && return Dict{String,Any}("type" => "string", "format" => "date")
-    T === DateTime && return Dict{String,Any}("type" => "string", "format" => "date-time")
+    T <: Dates.AbstractDateTime && return Dict{String,Any}("type" => "string", "format" => "date-time")
     T === Time && return Dict{String,Any}("type" => "string", "pattern" => "^\\d{2}:\\d{2}(:\\d{2})?\$")
     T <: Enum && return Dict{String,Any}("type" => "string", "enum" => [string(x) for x in instances(T)])
     T === JSON.JSONText && return Dict{String,Any}()
