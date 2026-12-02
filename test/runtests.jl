@@ -19,6 +19,11 @@ using StructUtils
 end
 end
 
+"An instant type other than `DateTime`, as `Dates.Timestamp` is."
+struct Stamp <: Dates.AbstractDateTime
+    ticks::Int64
+end
+
 "Document one more route without keeping it in `ENDPOINTS`."
 function scratch_endpoint(route; kw...)
     RouteDocs.endpoint(route; summary = "Scratch route", description = "A scratch route.",
@@ -107,6 +112,7 @@ end
     @test schemas["Note"]["description"] == "A note."
     @test schemas["Note"]["required"] == ["id", "text", "created_at"]
     @test schemas["Note"]["properties"]["created_at"]["format"] == "date-time"
+    @test RouteDocs.schema(Stamp) == Dict("type" => "string", "format" => "date-time")
     @test schemas["Note"]["properties"]["color"]["type"] == ["string", "null"]
     @test doc["components"]["securitySchemes"]["token"]["scheme"] == "bearer"
     @test JSON.parse(JSON.json(doc)) == JSON.parse(JSON.json(doc; pretty = 2))
