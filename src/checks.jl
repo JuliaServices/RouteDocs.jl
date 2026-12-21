@@ -126,11 +126,14 @@ function official_problems(e::Endpoint, where_::String, widgets::Set{Symbol}, ve
         isempty(t.auto_key) || t.auto_key in fields ||
             push!(out, "$(where_) auto_key $(t.auto_key) is not a field of $(e.body)")
     end
-    if t.read_only === true && (e.notifies || e.moves_money || t.destructive)
+    if t.read_only === true && has_side_effects(e)
         push!(out, "$(where_) tool $(t.name) is marked read_only = true but has side effects (notifies, moves_money, or destructive)")
     end
     args = tool_arguments(e)
     defaultable = Set{String}(a.name for a in args if a.location in (:query, :body))
+    if !isempty(t.auto_key) && haskey(t.defaults, get(t.rename, t.auto_key, t.auto_key))
+        push!(out, "$(where_) auto_key $(t.auto_key) cannot have a fixed default")
+    end
     for name in keys(t.defaults)
         name in defaultable || push!(out, "$(where_) has a default for $(name), which is not one of its query or body tool arguments")
     end

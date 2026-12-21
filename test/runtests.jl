@@ -304,6 +304,32 @@ end
     @test any(i -> occursin("operation_id cannot be empty", i), bad_issues)
     @test any(i -> occursin("has a default for note_id", i), bad_issues)
     @test any(i -> occursin("has a default for missing_arg", i), bad_issues)
+    @test !only(RouteDocs.mcp_tools([bad_readonly])).annotations["readOnlyHint"]
+
+    # Known effects also override the inference from the method or tool name.
+    for e in (scratch_endpoint("GET /v1/paid"; moves_money = true,
+                  mcp = RouteDocs.tool("get_receipt"; title = "Receipt")),
+              scratch_endpoint("POST /v1/delete"; mcp = RouteDocs.tool("preview_delete";
+                  title = "Delete", destructive = true)))
+        shown = only(RouteDocs.mcp_tools([e]))
+        @test !shown.annotations["readOnlyHint"]
+        @test !occursin("Read-only", shown.description)
+    end
+
+    renamed = scratch_endpoint("POST /v1/filtered"; body = Example.CreateNoteRequest,
+        required = ["text"], operation_id = "  stableName  ",
+        mcp = RouteDocs.tool("create_filtered"; title = "Filter", auto_key = "request_key",
+            rename = (text = "filter", request_key = "key"), omit = ["color"],
+            defaults = (filter = "any", text = "raw", key = "fixed", color = "red")))
+    @test RouteDocs.operation_id(renamed) == "stableName"
+    args = Dict(a.name => a for a in RouteDocs.tool_arguments(renamed))
+    @test !args["filter"].required && args["filter"].schema["default"] == "any"
+    @test !haskey(args["key"].schema, "default")
+    issues = RouteDocs.problems(; routes = Set([("POST", "/v1/filtered"), ROUTES...]),
+        widgets = WIDGETS, verbs = VERBS, endpoints = [RouteDocs.ENDPOINTS; renamed])
+    @test any(i -> occursin("auto_key request_key cannot have a fixed default", i), issues)
+    @test any(i -> occursin("has a default for text", i), issues)
+    @test any(i -> occursin("has a default for color", i), issues)
 end
 
 @testset "reset!" begin

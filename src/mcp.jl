@@ -51,15 +51,15 @@ function tool_arguments(e::Endpoint; auto_key_note::AbstractString = "")
     for (field, s, required) in body_fields(e)
         field in t.omit && continue
         arg_name = get(t.rename, field, field)
+        # body_fields returns a fresh schema for each field. A generated
+        # idempotency key must never receive the same literal default on every call.
         if field == t.auto_key
             required = false
-            s = copy(s)
             delete!(s, "minLength")
+            delete!(s, "default")
             s["description"] = join(filter(!isempty, [get(s, "description", ""), auto_key_note]), " ")
-        end
-        if haskey(t.defaults, arg_name)
+        elseif haskey(t.defaults, arg_name)
             required = false
-            s = copy(s)
             s["default"] = t.defaults[arg_name]
         end
         # A body that is not an object (such as a list) is one argument sent as the whole body.
@@ -178,12 +178,12 @@ function tool_description(e::Endpoint; service::AbstractString = "")
     return join(parts, "\n\n")
 end
 
-"""
-A tool that changes nothing: explicitly marked `read_only = true`, or (when
-`read_only` is left `nothing`) a `GET`, `preview_*`, or `validate_*` tool.
-"""
+has_side_effects(e::Endpoint) = e.notifies || e.moves_money || (e.mcp::Tool).destructive
+
+"Declared side effects take precedence over read-only hints and naming conventions."
 function is_read_only(e::Endpoint)
     t = e.mcp::Tool
+    has_side_effects(e) && return false
     t.read_only !== nothing && return t.read_only
     return e.method == "GET" ||
         any(prefix -> startswith(t.name, prefix), ("preview_", "validate_"))
