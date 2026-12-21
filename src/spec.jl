@@ -33,6 +33,12 @@ Agent-facing options for an endpoint that is exposed as an MCP tool.
   refunds). Hosts ask the person before running destructive tools.
 - `idempotent`: repeating the same call has no further effect. Defaults to true
   for PUT and DELETE and false for POST.
+- `read_only`: override whether the tool only reads data (`true` or `false`).
+  Defaults to `true` for `GET` routes and tools named `preview_*` or
+  `validate_*`, and `false` otherwise. Use `read_only = true` for `POST`
+  query/report routes that accept a JSON filter body without mutating state.
+  Tools marked destructive or known to send notifications or move money are
+  always described as changing data.
 - `widget`: the display widget for the result, or `nothing` for text only.
 - `rename`: maps a body field name to a different argument name when it would
   collide with a path or query parameter.
@@ -42,9 +48,11 @@ Agent-facing options for an endpoint that is exposed as an MCP tool.
   that the MCP server fills in when the agent leaves it out, so the argument is
   optional. [`mcp_tools`](@ref)'s `auto_key_note` tells agents how the server
   picks the key.
-- `defaults`: values the MCP server sends for query parameters the agent leaves
-  out, such as `(limit = 50,)`. Use it to keep a tool result small enough for an
-  assistant when the route itself returns everything by default.
+- `defaults`: values the MCP server sends for query or body tool arguments the
+  agent leaves out, such as `(limit = 50,)`. Use it to keep a tool result small
+  enough for an assistant when the route itself returns more by default.
+  Use the exposed argument name after any rename. An auto-generated key
+  cannot have a fixed default.
 """
 struct Tool
     name::String
@@ -52,6 +60,7 @@ struct Tool
     guidance::String
     destructive::Bool
     idempotent::Union{Bool,Nothing}
+    read_only::Union{Bool,Nothing}
     widget::Union{Symbol,Nothing}
     rename::Dict{String,String}
     omit::Vector{String}
@@ -62,10 +71,11 @@ end
 "See [`Tool`](@ref)."
 tool(name::AbstractString; title::AbstractString, guidance::AbstractString = "",
      destructive::Bool = false, idempotent::Union{Bool,Nothing} = nothing,
+     read_only::Union{Bool,Nothing} = nothing,
      widget::Union{Symbol,Nothing} = nothing, rename = Dict{String,String}(),
      omit = String[], auto_key::AbstractString = "", defaults = (;)) =
-    Tool(String(name), String(title), strip_text(guidance), destructive, idempotent, widget,
-         Dict{String,String}(String(k) => String(v) for (k, v) in pairs(rename)),
+    Tool(String(name), String(title), strip_text(guidance), destructive, idempotent, read_only,
+         widget, Dict{String,String}(String(k) => String(v) for (k, v) in pairs(rename)),
          String.(collect(omit)), String(auto_key),
          Dict{String,Any}(String(k) => v for (k, v) in pairs(defaults)))
 
@@ -112,6 +122,7 @@ struct Endpoint
     notifies::Bool
     moves_money::Bool
     mcp::Union{Tool,Exclusion}
+    operation_id::Union{String,Nothing}
     source::String
 end
 
@@ -184,6 +195,10 @@ Keywords:
   as `:internal`, documents a route that [`openapi`](@ref) and
   [`mcp_tools`](@ref) leave out.
 - `mcp`: a [`tool`](@ref) or an [`excluded`](@ref) reason.
+- `operation_id`: explicit OpenAPI `operationId` override. Defaults to the
+  endpoint's MCP tool name when it has one, or a slug built from its method and
+  path. Useful for preserving an established SDK operation name when a route
+  gains or renames an MCP tool.
 - `source`: where the documentation is, for [`problems`](@ref) messages. It
   defaults to the `directory/file:line` of the call.
 """
@@ -206,6 +221,7 @@ function endpoint(route::AbstractString;
                   moves_money::Bool = false,
                   audience::Symbol = :official,
                   mcp::Union{Tool,Exclusion} = Exclusion(""),
+                  operation_id::Union{AbstractString,Nothing} = nothing,
                   source::AbstractString = caller_source())
     isempty(CURRENT_GROUP[]) && throw(ArgumentError("call RouteDocs.group before documenting $(route)"))
     parts = split(strip(route), ' '; limit = 2)
@@ -230,7 +246,8 @@ function endpoint(route::AbstractString;
                                       for (k, v) in pairs(fields)),
         response, strip_text(returns), Int(status), String(content_type),
         Pair{Int,String}[Int(first(e)) => strip_text(last(e)) for e in errors],
-        notifies, moves_money, mcp, String(source)))
+        notifies, moves_money, mcp,
+        operation_id === nothing ? nothing : String(strip(operation_id)), String(source)))
     return nothing
 end
 

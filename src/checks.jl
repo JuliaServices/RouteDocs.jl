@@ -87,6 +87,8 @@ function official_problems(e::Endpoint, where_::String, widgets::Set{Symbol}, ve
     isempty(e.description) && push!(out, "$(where_) needs a description")
     isempty(e.access) && push!(out, "$(where_) needs `access` (who can use it)")
     isempty(e.returns) && e.status != 204 && push!(out, "$(where_) needs `returns`")
+    e.operation_id !== nothing && isempty(strip(e.operation_id)) &&
+        push!(out, "$(where_) operation_id cannot be empty")
     for p in e.path_params
         isempty(p.description) && push!(out, "$(where_) path parameter $(p.name) needs a description (add it to RouteDocs.PATH_PARAMS or `params`)")
     end
@@ -124,11 +126,19 @@ function official_problems(e::Endpoint, where_::String, widgets::Set{Symbol}, ve
         isempty(t.auto_key) || t.auto_key in fields ||
             push!(out, "$(where_) auto_key $(t.auto_key) is not a field of $(e.body)")
     end
+    if t.read_only === true && has_side_effects(e)
+        push!(out, "$(where_) tool $(t.name) is marked read_only = true but has side effects (notifies, moves_money, or destructive)")
+    end
+    args = tool_arguments(e)
+    defaultable = Set{String}(a.name for a in args if a.location in (:query, :body))
+    if !isempty(t.auto_key) && haskey(t.defaults, get(t.rename, t.auto_key, t.auto_key))
+        push!(out, "$(where_) auto_key $(t.auto_key) cannot have a fixed default")
+    end
     for name in keys(t.defaults)
-        any(p -> p.name == name, e.query) || push!(out, "$(where_) has a default for $(name), which is not one of its query parameters")
+        name in defaultable || push!(out, "$(where_) has a default for $(name), which is not one of its query or body tool arguments")
     end
     names = Dict{String,Symbol}()
-    for a in tool_arguments(e)
+    for a in args
         if haskey(names, a.name)
             push!(out, "$(where_) tool argument $(a.name) comes from both the $(names[a.name]) and the $(a.location); rename the body field with `rename`")
         else

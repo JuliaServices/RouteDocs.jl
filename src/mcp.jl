@@ -50,14 +50,20 @@ function tool_arguments(e::Endpoint; auto_key_note::AbstractString = "")
     whole_body = !is_object_struct(something(e.body, Nothing))
     for (field, s, required) in body_fields(e)
         field in t.omit && continue
+        arg_name = get(t.rename, field, field)
+        # body_fields returns a fresh schema for each field. A generated
+        # idempotency key must never receive the same literal default on every call.
         if field == t.auto_key
             required = false
-            s = copy(s)
             delete!(s, "minLength")
+            delete!(s, "default")
             s["description"] = join(filter(!isempty, [get(s, "description", ""), auto_key_note]), " ")
+        elseif haskey(t.defaults, arg_name)
+            required = false
+            s["default"] = t.defaults[arg_name]
         end
         # A body that is not an object (such as a list) is one argument sent as the whole body.
-        push!(args, ToolArgument(get(t.rename, field, field), :body, whole_body ? "" : field, required, s))
+        push!(args, ToolArgument(arg_name, :body, whole_body ? "" : field, required, s))
     end
     return args
 end
@@ -172,12 +178,16 @@ function tool_description(e::Endpoint; service::AbstractString = "")
     return join(parts, "\n\n")
 end
 
-"""
-A tool that changes nothing: a GET, or a `preview_` or `validate_` tool, which
-only shows what a change would do.
-"""
-is_read_only(e::Endpoint) = e.method == "GET" ||
-    any(prefix -> startswith((e.mcp::Tool).name, prefix), ("preview_", "validate_"))
+has_side_effects(e::Endpoint) = e.notifies || e.moves_money || (e.mcp::Tool).destructive
+
+"Declared side effects take precedence over read-only hints and naming conventions."
+function is_read_only(e::Endpoint)
+    t = e.mcp::Tool
+    has_side_effects(e) && return false
+    t.read_only !== nothing && return t.read_only
+    return e.method == "GET" ||
+        any(prefix -> startswith(t.name, prefix), ("preview_", "validate_"))
+end
 
 function effect_lines(e::Endpoint, service::AbstractString)
     t = e.mcp::Tool
