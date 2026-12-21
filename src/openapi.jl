@@ -40,8 +40,9 @@ function ordered(@nospecialize(x); property_order::Union{Nothing,Vector{String}}
     return x
 end
 
-"The OpenAPI `operationId` of `e`: its MCP tool name, or one made from its method and path."
+"The OpenAPI `operationId` of `e`: its explicit `operation_id`, its MCP tool name, or one made from its method and path."
 function operation_id(e::Endpoint)
+    e.operation_id !== nothing && return e.operation_id
     e.mcp isa Tool && return (e.mcp::Tool).name
     slug = replace(lowercase(e.path), r"[{}]" => "", r"[^a-z0-9]+" => "_")
     return string(lowercase(e.method), "_", strip(slug, '_'))

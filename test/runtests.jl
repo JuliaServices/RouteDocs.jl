@@ -260,6 +260,50 @@ end
     maybe = scratch_endpoint("GET /v1/notes/maybe"; response = Union{Example.Note,Nothing}, mcp = RouteDocs.excluded("Only for the web app."))
     @test isempty(RouteDocs.contract_problems(; bodies = [], query_params = [],
         responses = [("GET", "/v1/notes/maybe", Nothing), ("GET", "/v1/notes/maybe", Example.Note)], endpoints = [maybe]))
+
+    # POST read-only tool with body defaults and explicit OpenAPI operation_id override.
+    report = scratch_endpoint("POST /v1/notes/search";
+        body = Example.CreateNoteRequest,
+        operation_id = "post_v1_notes_search",
+        mcp = RouteDocs.tool("search_notes";
+            title = "Search notes",
+            read_only = true,
+            defaults = (text = "all", color = "yellow")))
+    @test RouteDocs.operation_id(report) == "post_v1_notes_search"
+    report_doc = RouteDocs.openapi([report]; title = "Notes API", version = "1")
+    @test report_doc["paths"]["/v1/notes/search"]["post"]["operationId"] == "post_v1_notes_search"
+    @test report_doc["paths"]["/v1/notes/search"]["post"]["x-mcp-tool"] == "search_notes"
+    report_tool = only(RouteDocs.mcp_tools([report]; service = "Notes"))
+    @test report_tool.annotations["readOnlyHint"] == true
+    @test !haskey(report_tool.annotations, "destructiveHint")
+    @test !haskey(report_tool.annotations, "idempotentHint")
+    @test occursin("Read-only: this changes nothing.", report_tool.description)
+    @test !occursin("This changes Notes data.", report_tool.description)
+    @test report_tool.input_schema["properties"]["text"]["default"] == "all"
+    @test report_tool.input_schema["properties"]["color"]["default"] == "yellow"
+    @test !haskey(report_tool.input_schema, "required")
+    @test isempty(RouteDocs.problems(; routes = Set([("POST", "/v1/notes/search"), ROUTES...]),
+        widgets = WIDGETS, verbs = VERBS, endpoints = [RouteDocs.ENDPOINTS; report]))
+
+    # Explicit read_only = false overrides GET / preview_ / validate_ defaults.
+    mutating_get = scratch_endpoint("GET /v1/notes/preview";
+        mcp = RouteDocs.tool("preview_notes_with_side_effect"; title = "Preview", read_only = false))
+    mutating_tool = only(RouteDocs.mcp_tools([mutating_get]; service = "Notes"))
+    @test mutating_tool.annotations["readOnlyHint"] == false
+    @test mutating_tool.annotations["destructiveHint"] == false
+    @test occursin("This changes Notes data.", mutating_tool.description)
+
+    # Problems catch read_only = true paired with side effects, empty operation_id, and invalid defaults.
+    bad_readonly = scratch_endpoint("POST /v1/notes/{note_id}/bad-read";
+        body = Example.CreateNoteRequest, notifies = true, operation_id = "  ",
+        mcp = RouteDocs.tool("get_bad_read"; title = "Bad", read_only = true,
+            defaults = (note_id = "1", missing_arg = 2)))
+    bad_issues = RouteDocs.problems(; routes = Set([("POST", "/v1/notes/{note_id}/bad-read"), ROUTES...]),
+        widgets = WIDGETS, verbs = VERBS, endpoints = [RouteDocs.ENDPOINTS; bad_readonly])
+    @test any(i -> occursin("marked read_only = true but has side effects", i), bad_issues)
+    @test any(i -> occursin("operation_id cannot be empty", i), bad_issues)
+    @test any(i -> occursin("has a default for note_id", i), bad_issues)
+    @test any(i -> occursin("has a default for missing_arg", i), bad_issues)
 end
 
 @testset "reset!" begin
