@@ -81,13 +81,12 @@ routes = Set([("POST", "/v1/notes"), ("GET", "/v1/notes/{note_id}")])  # what yo
 issues = RouteDocs.problems(; routes)
 isempty(issues) || error(join(issues, "\n"))
 
-openapi = RouteDocs.openapi(;
+write("openapi.json", RouteDocs.openapi_json(;
     title = "Notes API",
     version = "1.0.0",
     servers = ["https://api.example.com"],
     security_schemes = Dict("token" => Dict("type" => "http", "scheme" => "bearer")),
-    security = endpoint -> [Dict("token" => String[])])
-write("openapi.json", JSON.json(openapi; pretty = 2))
+    security = endpoint -> [Dict("token" => String[])]))
 
 tools = RouteDocs.mcp_tools(; service = "Notes")
 write("tools.json", JSON.json([RouteDocs.tool_definition(t) for t in tools]; pretty = 2))
@@ -100,6 +99,26 @@ request to the API.
 
 Keys are written in a fixed order, so generated files diff cleanly when the
 documentation changes.
+
+## Multi-app specs, custom effects, and extensions
+
+- **Isolated specs (`RouteDocs.Spec`)**: pass a `spec = RouteDocs.Spec()` as the first
+  argument to `group`, `endpoint`, `problems`, `contract_problems`, `openapi`,
+  `openapi_json`, `mcp_tools`, and `reset!` to document multiple APIs in the same Julia
+  process without touching global state.
+- **Custom side effects (`register_effect!`)**: declare domain effects beyond the default
+  `:notifies` and `:moves_money` (for example `RouteDocs.register_effect!(spec, :deploys;
+  openapi_key = "x-deploys", warning = "...", open_world = true, mutates = true)`) and
+  attach them with `effects = [:deploys]`.
+- **OpenAPI extensions and tool metadata**: pass `extensions = ("x-rate-limit" => 60,)` on
+  `endpoint` and `meta = (scope = "notes:write",)` on `tool` (exposed on `McpTool.meta`,
+  and emitted as `"_meta"` via `tool_definition(t; include_meta = true)`).
+- **Custom audiences & verb lists**: filter output with `audiences = (:official, :beta)`,
+  validate audience values with `allowed_audiences`, and extend allowed tool verbs with
+  `extra_verbs = ("deploy",)` (or use `verbs = RouteDocs.CORE_TOOL_VERBS`).
+- **Router integration (`Servo.jl`)**: when `Servo` is loaded, `RouteDocs.routes_from(router)`
+  extracts the registered `(method, path)` pairs directly from a `Servo.Router` for
+  `RouteDocs.problems`.
 
 ## Documentation format
 
