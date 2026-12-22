@@ -49,41 +49,45 @@ function operation_id(e::Endpoint)
 end
 
 """
+    openapi(spec::Spec; title, version, ...) -> JSON.Object
     openapi(endpoints = ENDPOINTS; title, version, description = "", servers = [],
-            security_schemes = Dict(), security = e -> nothing, error_schema = nothing) -> JSON.Object
+            security_schemes = Dict(), security = e -> nothing, error_schema = nothing,
+            audiences = (:official,), groups = GROUPS, effects = EFFECTS) -> JSON.Object
 
-The OpenAPI 3.1 document for every official endpoint, with keys in a fixed order
-so the written file diffs cleanly.
+The OpenAPI 3.1 document for every endpoint whose `audience` is in `audiences`, with keys
+in a fixed order so the written file diffs cleanly.
 
 - `title`, `version`, `description`: the document's `info`.
 - `servers`: base URLs of the API.
-- `security_schemes`: `components.securitySchemes`, such as
-  `Dict("apiToken" => Dict("type" => "apiKey", "in" => "header", "name" => "X-Api-Key"))`.
-- `security`: a function of an [`Endpoint`](@ref) that returns its operation's
-  `security` list, such as `[Dict("apiToken" => String[])]`, `[]` for a route that
-  needs no credential, or `nothing` to leave the key out.
+- `security_schemes`: `components.securitySchemes`.
+- `security`: a function of an [`Endpoint`](@ref) returning its operation's `security`
+  list, `[]` for unauthenticated routes, or `nothing` to omit the key.
 - `error_schema`: the JSON Schema of every error response body, added as
-  `components.schemas.Error` and referenced by each endpoint's `errors`. Left
-  out, error responses have a description only.
+  `components.schemas.Error` and referenced by each endpoint's `errors`.
+- `audiences`: endpoint audiences to include (default `(:official,)`).
+- `groups`: group definitions for OpenAPI `tags` (default `GROUPS`, or `spec.groups`).
+- `effects`: registered [`EffectSpec`](@ref)s for emitting OpenAPI `x-*` effect flags.
 
 Each operation also carries `x-mcp-tool` (its tool name) or `x-mcp-excluded`
-(the reason it has none), and `x-sends-notifications` and `x-moves-money` when
-the endpoint documents those effects.
+(the reason it has none), any `openapi_key` configured on its declared effects,
+and any custom `extensions` on the endpoint.
 """
 function openapi(endpoints::Vector{Endpoint} = ENDPOINTS; title::AbstractString,
                  version::AbstractString, description::AbstractString = "",
                  servers = String[], security_schemes = Dict{String,Any}(),
-                 security = e -> nothing, error_schema = nothing)
+                 security = e -> nothing, error_schema = nothing,
+                 audiences = (:official,), groups::Vector{Group} = GROUPS,
+                 effects::AbstractDict = EFFECTS)
     refs = Dict{String,Any}()
     paths = Dict{String,Any}()
     used_groups = Set{String}()
     for e in endpoints
-        e.audience === :official || continue
+        e.audience in audiences || continue
         push!(used_groups, e.group)
         op = Dict{String,Any}(
             "operationId" => operation_id(e),
             "summary" => e.summary,
-            "description" => join(filter(!isempty, [e.description, "**Who can use this:** " * e.access]), "\n\n"),
+            "description" => join(filter(!isempty, [e.description, isempty(e.access) ? "" : "**Who can use this:** " * e.access]), "\n\n"),
             "tags" => [e.group],
         )
         params = Any[]
@@ -134,13 +138,17 @@ function openapi(endpoints::Vector{Endpoint} = ENDPOINTS; title::AbstractString,
         else
             op["x-mcp-excluded"] = (e.mcp::Exclusion).reason
         end
-        e.notifies && (op["x-sends-notifications"] = true)
-        e.moves_money && (op["x-moves-money"] = true)
+        for spec in _effect_specs(e, effects)
+            spec.openapi_key === nothing || (op[spec.openapi_key] = true)
+        end
+        for (k, v) in e.extensions
+            op[k] = v
+        end
         get!(paths, e.path, Dict{String,Any}())[lowercase(e.method)] = op
     end
     error_schema === nothing || (refs["Error"] = error_schema)
     tags = Any[Dict{String,Any}("name" => g.slug, "x-displayName" => g.label, "description" => g.description)
-               for g in GROUPS if g.slug in used_groups]
+               for g in groups if g.slug in used_groups]
     info = Dict{String,Any}("title" => String(title), "version" => String(version))
     isempty(description) || (info["description"] = String(description))
     components = Dict{String,Any}("schemas" => refs)
@@ -149,4 +157,18 @@ function openapi(endpoints::Vector{Endpoint} = ENDPOINTS; title::AbstractString,
                            "paths" => paths, "components" => components)
     isempty(servers) || (doc["servers"] = Any[Dict{String,Any}("url" => String(url)) for url in servers])
     return ordered(doc)
+end
+
+openapi(spec::Spec; groups::Vector{Group} = spec.groups, effects::AbstractDict = spec.effects, kw...) =
+    openapi(spec.endpoints; groups, effects, kw...)
+
+"""
+    openapi_json(spec_or_endpoints = DEFAULT_SPEC; pretty = 2, kwargs...) -> String
+
+Serialize the OpenAPI 3.1 document from [`openapi`](@ref) as formatted JSON ending with
+a newline.
+"""
+function openapi_json(target::Union{Spec,Vector{Endpoint}} = DEFAULT_SPEC; pretty::Int = 2, kw...)
+    doc = openapi(target; kw...)
+    return pretty > 0 ? JSON.json(doc; pretty) * "\n" : JSON.json(doc)
 end

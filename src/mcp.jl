@@ -20,11 +20,12 @@ struct McpTool
     body_required::Bool
     widget::String
     auto_key::String
+    meta::Dict{String,Any}
     endpoint::Endpoint
 end
 
-"Whether `e` is an official endpoint documented with a [`tool`](@ref)."
-is_tool(e::Endpoint) = e.audience === :official && e.mcp isa Tool
+"Whether `e` is an endpoint in `audiences` documented with a [`Tool`](@ref)."
+is_tool(e::Endpoint; audiences = (:official,)) = e.audience in audiences && e.mcp isa Tool
 
 """
     tool_arguments(e::Endpoint; auto_key_note = "") -> Vector{ToolArgument}
@@ -112,23 +113,62 @@ function with_fields(s::Dict{String,Any}, extra)
     return out
 end
 
-"""
-    mcp_tools(endpoints = ENDPOINTS; service = "", auto_key_note = "") -> Vector{McpTool}
+function _effect_specs(e::Endpoint, effects::AbstractDict)
+    specs = EffectSpec[]
+    for sym in e.effects
+        spec = get(effects, sym, nothing)
+        spec === nothing || push!(specs, spec)
+    end
+    return specs
+end
 
-The MCP tools for every official endpoint documented with [`tool`](@ref), in
+function has_side_effects(e::Endpoint; effects::AbstractDict = EFFECTS)
+    (e.mcp isa Tool && (e.mcp::Tool).destructive) && return true
+    for sym in e.effects
+        spec = get(effects, sym, nothing)
+        # Unknown effects default to mutating so read-only cannot silently hide them.
+        (spec === nothing || spec.mutates) && return true
+    end
+    return false
+end
+
+"Declared side effects take precedence over read-only hints and naming conventions."
+function is_read_only(e::Endpoint; effects::AbstractDict = EFFECTS)
+    t = e.mcp::Tool
+    has_side_effects(e; effects) && return false
+    t.read_only !== nothing && return t.read_only
+    return e.method == "GET" ||
+        any(prefix -> startswith(t.name, prefix), ("preview_", "validate_"))
+end
+
+function is_open_world(e::Endpoint; effects::AbstractDict = EFFECTS)
+    t = e.mcp::Tool
+    t.open_world !== nothing && return t.open_world
+    return any(s -> s.open_world, _effect_specs(e, effects))
+end
+
+"""
+    mcp_tools(spec::Spec; service = "", auto_key_note = "", audiences = (:official,)) -> Vector{McpTool}
+    mcp_tools(endpoints = ENDPOINTS; service = "", auto_key_note = "", audiences = (:official,), effects = EFFECTS) -> Vector{McpTool}
+
+The MCP tools for every endpoint in `audiences` documented with [`tool`](@ref), in
 documentation order.
 
 - `service`: the name of the system the tools change, used in "This changes
   `service` data." Left empty, the sentence is "This changes data."
 - `auto_key_note`: a sentence added to the description of each tool's `auto_key`
-  argument, telling agents what the MCP server does when they leave it out,
-  such as how long a repeated call reuses the key.
+  argument, telling agents what the MCP server does when they leave it out.
+- `audiences`: tuple/set of endpoint audiences to include (default `(:official,)`).
+- `effects`: effect definitions mapping effect symbols to [`EffectSpec`](@ref).
 """
-function mcp_tools(endpoints::Vector{Endpoint} = ENDPOINTS; service::AbstractString = "",
-                   auto_key_note::AbstractString = "")
+function mcp_tools(endpoints::Vector{Endpoint} = ENDPOINTS;
+                   service::AbstractString = "",
+                   auto_key_note::AbstractString = "",
+                   audiences = (:official,),
+                   effects::AbstractDict = EFFECTS)
     tools = McpTool[]
     for e in endpoints
-        is_tool(e) || continue
+        is_tool(e; audiences) || continue
         t = e.mcp::Tool
         args = tool_arguments(e; auto_key_note)
         props = Dict{String,Any}()
@@ -143,62 +183,56 @@ function mcp_tools(endpoints::Vector{Endpoint} = ENDPOINTS; service::AbstractStr
             "additionalProperties" => false,
         )
         isempty(required) || (input["required"] = required)
-        read_only = is_read_only(e)
+        read_only = is_read_only(e; effects)
         annotations = Dict{String,Any}(
             "title" => t.title,
             "readOnlyHint" => read_only,
-            "openWorldHint" => e.notifies || e.moves_money,
+            "openWorldHint" => is_open_world(e; effects),
         )
         if !read_only
             annotations["destructiveHint"] = t.destructive
             annotations["idempotentHint"] = something(t.idempotent, e.method in ("PUT", "DELETE"))
         end
-        push!(tools, McpTool(t.name, t.title, tool_description(e; service), input, annotations,
+        push!(tools, McpTool(t.name, t.title, tool_description(e; service, effects), input, annotations,
             e.method, e.path, args, e.body_required, t.widget === nothing ? "" : String(t.widget),
-            t.auto_key, e))
+            t.auto_key, copy(t.meta), e))
     end
     return tools
 end
 
+mcp_tools(spec::Spec; service::AbstractString = "", auto_key_note::AbstractString = "",
+          audiences = (:official,), effects::AbstractDict = spec.effects) =
+    mcp_tools(spec.endpoints; service, auto_key_note, audiences, effects)
+
 """
-    tool_description(e; service = "") -> String
+    tool_description(e; service = "", effects = EFFECTS) -> String
 
 The description an agent reads before calling the tool: what it does, who may use
 it, what it returns, its effects, and agent guidance.
 """
-function tool_description(e::Endpoint; service::AbstractString = "")
+function tool_description(e::Endpoint; service::AbstractString = "", effects::AbstractDict = EFFECTS)
     t = e.mcp::Tool
     parts = String[ensure_period(e.summary)]
     isempty(e.description) || push!(parts, e.description)
     push!(parts, "Who can use this: " * ensure_period(e.access))
     isempty(e.returns) || push!(parts, "Returns: " * ensure_period(e.returns))
-    effects = effect_lines(e, service)
-    isempty(effects) || push!(parts, join(effects, " "))
+    eff_lines = effect_lines(e, service; effects)
+    isempty(eff_lines) || push!(parts, join(eff_lines, " "))
     isempty(t.guidance) || push!(parts, t.guidance)
     return join(parts, "\n\n")
 end
 
-has_side_effects(e::Endpoint) = e.notifies || e.moves_money || (e.mcp::Tool).destructive
-
-"Declared side effects take precedence over read-only hints and naming conventions."
-function is_read_only(e::Endpoint)
-    t = e.mcp::Tool
-    has_side_effects(e) && return false
-    t.read_only !== nothing && return t.read_only
-    return e.method == "GET" ||
-        any(prefix -> startswith(t.name, prefix), ("preview_", "validate_"))
-end
-
-function effect_lines(e::Endpoint, service::AbstractString)
+function effect_lines(e::Endpoint, service::AbstractString; effects::AbstractDict = EFFECTS)
     t = e.mcp::Tool
     lines = String[]
-    if is_read_only(e)
+    if is_read_only(e; effects)
         push!(lines, "Read-only: this changes nothing.")
     else
         push!(lines, isempty(service) ? "This changes data." : "This changes $(service) data.")
     end
-    e.notifies && push!(lines, "It sends email or text messages to people, so confirm the recipients and wording with the user first.")
-    e.moves_money && push!(lines, "It moves or records money, so confirm the exact amount with the user first.")
+    for spec in _effect_specs(e, effects)
+        isempty(spec.warning) || push!(lines, spec.warning)
+    end
     t.destructive && push!(lines, "It deletes, cancels, or overwrites data, so get the user's explicit go-ahead first.")
     return lines
 end
@@ -207,16 +241,21 @@ ensure_period(text::AbstractString) =
     isempty(text) || endswith(text, ".") || endswith(text, "?") || endswith(text, ")") ? String(text) : string(text, ".")
 
 """
-    tool_definition(tool) -> JSON.Object
+    tool_definition(tool; include_meta = false) -> JSON.Object
 
 The tool as an MCP server lists it in its `tools/list` answer: `name`, `title`,
 `description`, `inputSchema` (arguments in [`tool_arguments`](@ref) order), and
-`annotations`.
+`annotations`. Pass `include_meta = true` to also emit `"_meta"` when `tool.meta`
+is non-empty.
 """
-tool_definition(t::McpTool) = ordered(Dict{String,Any}(
-    "name" => t.name,
-    "title" => t.title,
-    "description" => t.description,
-    "inputSchema" => ordered(t.input_schema; property_order = [a.name for a in t.arguments]),
-    "annotations" => t.annotations,
-))
+function tool_definition(t::McpTool; include_meta::Bool = false)
+    d = Dict{String,Any}(
+        "name" => t.name,
+        "title" => t.title,
+        "description" => t.description,
+        "inputSchema" => ordered(t.input_schema; property_order = [a.name for a in t.arguments]),
+        "annotations" => t.annotations,
+    )
+    include_meta && !isempty(t.meta) && (d["_meta"] = t.meta)
+    return ordered(d)
+end

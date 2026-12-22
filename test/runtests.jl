@@ -332,10 +332,151 @@ end
     @test any(i -> occursin("has a default for color", i), issues)
 end
 
+@testset "isolated Spec, custom effects, extensions, audiences, and openapi_json" begin
+    spec = RouteDocs.Spec(; path_params = Dict("item_id" => "Item ID. Get it from `list_items`."))
+    RouteDocs.register_effect!(spec, :deploys_infra;
+        openapi_key = "x-deploys-infra",
+        warning = "It modifies live infrastructure, so confirm the target environment first.",
+        open_world = true,
+        mutates = true)
+    RouteDocs.register_effect!(spec, :audit_logged;
+        openapi_key = "x-audit-logged",
+        open_world = false,
+        mutates = false)
+
+    RouteDocs.group(spec, "items"; label = "Items", description = "Inventory items.")
+    RouteDocs.endpoint(spec, "GET /v1/items";
+        summary = "List items",
+        description = "Returns all items.",
+        access = "Any signed-in user.",
+        returns = "A list of items.",
+        effects = [:audit_logged],
+        extensions = ("x-rate-limit" => 120,),
+        mcp = RouteDocs.tool("list_items";
+            title = "List items",
+            meta = (scope = "items:read", ui = "table")))
+    RouteDocs.endpoint(spec, "POST /v1/items/{item_id}/deploy";
+        summary = "Deploy an item",
+        description = "Deploys the item to the target region.",
+        access = "Deployment operators.",
+        returns = "Deployment result.",
+        effects = [:deploys_infra],
+        mcp = RouteDocs.tool("deploy_item";
+            title = "Deploy an item",
+            meta = (scope = "items:deploy",)))
+    RouteDocs.endpoint(spec, "GET /v1/items/{item_id}/beta";
+        summary = "Read beta item metrics",
+        description = "Returns experimental item metrics.",
+        access = "Beta testers.",
+        returns = "Metrics payload.",
+        audience = :beta,
+        mcp = RouteDocs.tool("get_item_beta";
+            title = "Read beta item metrics",
+            open_world = true))
+    RouteDocs.endpoint(spec, "GET /v1/items/internal-status";
+        summary = "Internal health check",
+        audience = :internal)
+
+    # Global DEFAULT_SPEC is untouched by Spec operations.
+    @test length(RouteDocs.ENDPOINTS) == 6
+    @test length(spec.endpoints) == 4
+    @test !haskey(RouteDocs.EFFECTS, :deploys_infra)
+
+    spec_routes = Set([
+        ("GET", "/v1/items"),
+        ("POST", "/v1/items/{item_id}/deploy"),
+        ("GET", "/v1/items/{item_id}/beta"),
+        ("GET", "/v1/items/internal-status"),
+    ])
+
+    # extra_verbs + allowed_audiences + custom audiences
+    @test isempty(RouteDocs.problems(spec;
+        routes = spec_routes,
+        verbs = RouteDocs.CORE_TOOL_VERBS,
+        extra_verbs = ("deploy",),
+        audiences = (:official, :beta),
+        allowed_audiences = (:official, :beta, :internal)))
+
+    bad_aud = RouteDocs.problems(spec;
+        routes = spec_routes,
+        extra_verbs = ("deploy",),
+        allowed_audiences = (:official, :internal))
+    @test any(i -> occursin("has audience beta, which is not one of", i), bad_aud)
+
+    # Custom OpenAPI extensions & effects
+    doc = RouteDocs.openapi(spec; title = "Items API", version = "2.0.0")
+    @test sort(collect(keys(doc["paths"]))) == ["/v1/items", "/v1/items/{item_id}/deploy"]
+    @test doc["paths"]["/v1/items"]["get"]["x-audit-logged"] == true
+    @test doc["paths"]["/v1/items"]["get"]["x-rate-limit"] == 120
+    @test doc["paths"]["/v1/items/{item_id}/deploy"]["post"]["x-deploys-infra"] == true
+
+    # Including :beta audience exposes the beta route too
+    beta_doc = RouteDocs.openapi(spec; title = "Items API", version = "2.0.0", audiences = (:official, :beta))
+    @test haskey(beta_doc["paths"], "/v1/items/{item_id}/beta")
+
+    # openapi_json convenience helper
+    json_str = RouteDocs.openapi_json(spec; title = "Items API", version = "2.0.0")
+    @test endswith(json_str, "\n")
+    @test JSON.parse(json_str)["info"]["title"] == "Items API"
+    compact_str = RouteDocs.openapi_json(spec; title = "Items API", version = "2.0.0", pretty = 0)
+    @test !occursin("\n", compact_str)
+
+    # MCP tools: non-mutating effect preserves readOnlyHint, mutating effect sets openWorldHint & warning,
+    # explicit open_world override works, and meta / include_meta work.
+    tools = RouteDocs.mcp_tools(spec; service = "Items", audiences = (:official, :beta))
+    @test [t.name for t in tools] == ["list_items", "deploy_item", "get_item_beta"]
+    byname = Dict(t.name => t for t in tools)
+    @test byname["list_items"].annotations["readOnlyHint"] == true
+    @test byname["list_items"].annotations["openWorldHint"] == false
+    @test byname["list_items"].meta == Dict("scope" => "items:read", "ui" => "table")
+    @test !haskey(RouteDocs.tool_definition(byname["list_items"]), "_meta")
+    @test RouteDocs.tool_definition(byname["list_items"]; include_meta = true)["_meta"]["scope"] == "items:read"
+
+    @test byname["deploy_item"].annotations["readOnlyHint"] == false
+    @test byname["deploy_item"].annotations["openWorldHint"] == true
+    @test occursin("modifies live infrastructure", byname["deploy_item"].description)
+
+    @test byname["get_item_beta"].annotations["readOnlyHint"] == true
+    @test byname["get_item_beta"].annotations["openWorldHint"] == true
+
+    # Unknown effect is flagged by problems and conservatively treated as mutating
+    RouteDocs.endpoint(spec, "GET /v1/items/unknown-effect";
+        summary = "Unknown effect route",
+        description = "Uses an unregistered effect.",
+        access = "Admins.",
+        returns = "Nothing.",
+        effects = [:not_registered],
+        mcp = RouteDocs.tool("get_unknown_effect"; title = "Unknown", read_only = true))
+    unk_issues = RouteDocs.problems(spec;
+        routes = push!(copy(spec_routes), ("GET", "/v1/items/unknown-effect")),
+        extra_verbs = ("deploy",))
+    pop!(spec.endpoints)
+    @test any(i -> occursin("declares unknown effect :not_registered", i), unk_issues)
+    @test any(i -> occursin("marked read_only = true but has side effects", i), unk_issues)
+
+    # contract_problems(spec; ...)
+    @test isempty(RouteDocs.contract_problems(spec; bodies = [], responses = [], query_params = []))
+    @test length(RouteDocs.contract_problems(spec; bodies = [], responses = [],
+        query_params = [("GET", "/v1/items", "undocumented")])) == 1
+
+    # reset!(spec) clears only spec, leaving DEFAULT_SPEC intact
+    RouteDocs.reset!(spec)
+    @test isempty(spec.endpoints) && isempty(spec.groups)
+    @test length(RouteDocs.ENDPOINTS) == 6
+end
+
 @testset "reset!" begin
     RouteDocs.reset!()
     @test isempty(RouteDocs.ENDPOINTS) && isempty(RouteDocs.GROUPS)
     @test_throws ArgumentError RouteDocs.endpoint("GET /v1/notes"; summary = "No group yet")
+end
+
+@testset "RouteDocsServoExt" begin
+    @eval using Servo
+    router = Servo.Router()
+    Servo.register!(router, :GET, "/v1/items", req -> "ok"; auth = Servo.Public(ratelimit = false))
+    Servo.register!(router, :POST, "/v1/items/{item_id}", req -> "ok"; auth = Servo.Public(ratelimit = false))
+    @test RouteDocs.routes_from(router) == Set([("GET", "/v1/items"), ("POST", "/v1/items/{item_id}")])
 end
 
 end

@@ -1,32 +1,48 @@
 const TOOL_NAME = r"^[a-z][a-z0-9_]{2,63}$"
-"""
-The verbs a tool name may start with, as in `list_events` or `refund_payment`.
-Pass your own to [`problems`](@ref) as `verbs` to allow others.
-"""
-const TOOL_VERBS = ("list", "get", "create", "update", "delete", "set", "add", "remove",
-    "cancel", "send", "record", "publish", "generate", "preview", "search", "find", "check",
-    "approve", "deny", "promote", "refund", "invite", "resend", "revoke", "accept", "decline",
-    "report", "clear", "assign", "move", "copy", "clone", "archive", "disconnect", "restore", "start", "finish",
-    "complete", "reopen", "import", "export", "validate", "seed", "swap", "undo", "transfer",
-    "submit", "save", "lock", "unlock", "close", "open", "register", "join", "leave", "claim",
-    "resolve", "keep", "rename", "connect", "refresh", "subscribe", "unsubscribe", "message",
-    "reply", "score", "adjudicate", "finalize", "pair", "shorten", "repair", "draft", "pick",
-    "evaluate", "select", "book", "check_in", "mark", "remind", "review", "attach", "detach",
-    "duplicate", "reorder", "upsert", "confirm", "request", "respond", "summarize", "show",
-    "rotate", "apply", "sync", "override", "split", "rejoin")
 
 """
-    problems(; routes, widgets = Set{Symbol}(), endpoints = ENDPOINTS, verbs = TOOL_VERBS) -> Vector{String}
+General-purpose CRUD and HTTP API action verbs that tool names may start with.
+Use `extra_verbs` or `verbs` in [`problems`](@ref) to extend with domain verbs.
+"""
+const CORE_TOOL_VERBS = ("list", "get", "create", "update", "delete", "set", "add", "remove",
+    "cancel", "send", "record", "publish", "generate", "preview", "search", "find", "check",
+    "approve", "deny", "promote", "refund", "invite", "resend", "revoke", "accept", "decline",
+    "report", "clear", "assign", "move", "copy", "clone", "archive", "disconnect", "restore",
+    "start", "finish", "complete", "reopen", "import", "export", "validate", "swap", "undo",
+    "transfer", "submit", "save", "lock", "unlock", "close", "open", "register", "join", "leave",
+    "claim", "resolve", "keep", "rename", "connect", "refresh", "subscribe", "unsubscribe",
+    "message", "reply", "finalize", "repair", "mark", "remind", "review", "attach", "detach",
+    "duplicate", "reorder", "upsert", "confirm", "request", "respond", "summarize", "show",
+    "rotate", "apply", "sync", "override", "split")
+
+"""
+Default tool verb prefixes accepted by [`problems`](@ref). Includes [`CORE_TOOL_VERBS`](@ref)
+plus additional action verbs; pass `extra_verbs = (...)` to add domain-specific verbs, or
+`verbs = (...)` to replace the list.
+"""
+const TOOL_VERBS = (CORE_TOOL_VERBS..., "seed", "score", "adjudicate", "pair", "shorten",
+    "draft", "pick", "evaluate", "select", "book", "check_in", "rejoin")
+
+"""
+    problems(spec::Spec; routes, widgets = Set{Symbol}(), verbs = TOOL_VERBS, extra_verbs = (),
+             audiences = (:official,), allowed_audiences = nothing) -> Vector{String}
+    problems(; routes, widgets = Set{Symbol}(), endpoints = ENDPOINTS, verbs = TOOL_VERBS,
+             extra_verbs = (), audiences = (:official,), allowed_audiences = nothing,
+             effects = EFFECTS, path_params = PATH_PARAMS) -> Vector{String}
 
 Every reason the API documentation is incomplete or inconsistent. `routes` is the
 set of `(method, path)` pairs the server registers, with paths written as they
 are documented (`/v1/notes/{note_id}`); `widgets` is the set of display widget
-names the MCP server can render. A tool name must start with one of `verbs` and
-an underscore, and a backticked name that does is taken to refer to a tool. An
-empty result means the OpenAPI document and the MCP tools are complete.
+names the MCP server can render. A tool name must start with one of `verbs` (plus
+`extra_verbs`) and an underscore, and a backticked name that does is taken to refer
+to a tool. Pass `allowed_audiences` to reject unexpected `audience` symbols. An empty
+result means the OpenAPI document and the MCP tools are complete.
 """
 function problems(; routes::Set{Tuple{String,String}}, widgets::Set{Symbol} = Set{Symbol}(),
-                  endpoints::Vector{Endpoint} = ENDPOINTS, verbs = TOOL_VERBS)
+                  endpoints::Vector{Endpoint} = ENDPOINTS, verbs = TOOL_VERBS,
+                  extra_verbs = (), audiences = (:official,), allowed_audiences = nothing,
+                  effects::AbstractDict = EFFECTS, path_params::AbstractDict = PATH_PARAMS)
+    all_verbs = isempty(extra_verbs) ? verbs : (verbs..., extra_verbs...)
     out = String[]
     seen = Dict{Tuple{String,String},String}()
     for e in endpoints
@@ -39,16 +55,22 @@ function problems(; routes::Set{Tuple{String,String}}, widgets::Set{Symbol} = Se
         end
         key in routes || push!(out, "$(where_) is documented but no such route is registered")
         isempty(e.summary) && push!(out, "$(where_) needs a summary")
-        e.audience === :official && append!(out, official_problems(e, where_, widgets, verbs))
+        if allowed_audiences !== nothing && !(e.audience in allowed_audiences)
+            push!(out, "$(where_) has audience $(e.audience), which is not one of $(allowed_audiences)")
+        end
+        for sym in e.effects
+            haskey(effects, sym) || push!(out, "$(where_) declares unknown effect :$(sym) (register it with register_effect!)")
+        end
+        e.audience in audiences && append!(out, official_problems(e, where_, widgets, all_verbs, effects))
     end
     ids = Dict{String,String}()
     for e in endpoints
-        e.audience === :official || continue
+        e.audience in audiences || continue
         id = operation_id(e)
         haskey(ids, id) && push!(out, "$(e.method) $(e.path) has the same OpenAPI operationId, $(id), as $(ids[id])")
         ids[id] = "$(e.method) $(e.path)"
     end
-    for (name, types) in sort!(collect(schema_names(endpoints)); by = first)
+    for (name, types) in sort!(collect(schema_names(endpoints; audiences)); by = first)
         length(types) > 1 && push!(out, "OpenAPI schema name $(name) would stand for more than one type: " *
             join(sort!(string.(collect(types))), ", ") * "; rename all but one")
     end
@@ -57,30 +79,36 @@ function problems(; routes::Set{Tuple{String,String}}, widgets::Set{Symbol} = Se
     end
     tools = Dict{String,String}()
     for e in endpoints
-        is_tool(e) || continue
+        is_tool(e; audiences) || continue
         name = (e.mcp::Tool).name
         haskey(tools, name) && push!(out, "MCP tool name $(name) is used by both $(tools[name]) and $(e.method) $(e.path)")
         tools[name] = "$(e.method) $(e.path)"
     end
     fields = known_field_names(endpoints)
     for e in endpoints
-        e.audience === :official || continue
+        e.audience in audiences || continue
         texts = [e.description, e.access, e.returns]
         e.mcp isa Tool && push!(texts, (e.mcp::Tool).guidance)
         e.mcp isa Exclusion && push!(texts, (e.mcp::Exclusion).reason)
-        for text in texts, ref in tool_references(text, verbs)
+        for text in texts, ref in tool_references(text, all_verbs)
             haskey(tools, ref) || ref in fields ||
                 push!(out, "$(e.method) $(e.path) ($(e.source)) mentions `$(ref)`, which is not an MCP tool")
         end
     end
-    for (name, text) in PATH_PARAMS, ref in tool_references(text, verbs)
+    for (name, text) in path_params, ref in tool_references(text, all_verbs)
         haskey(tools, ref) || ref in fields ||
             push!(out, "RouteDocs.PATH_PARAMS[$(repr(name))] mentions `$(ref)`, which is not an MCP tool")
     end
     return out
 end
 
-function official_problems(e::Endpoint, where_::String, widgets::Set{Symbol}, verbs)
+problems(spec::Spec; routes::Set{Tuple{String,String}}, widgets::Set{Symbol} = Set{Symbol}(),
+         verbs = TOOL_VERBS, extra_verbs = (), audiences = (:official,), allowed_audiences = nothing,
+         effects::AbstractDict = spec.effects, path_params::AbstractDict = spec.path_params) =
+    problems(; routes, widgets, endpoints = spec.endpoints, verbs, extra_verbs, audiences,
+             allowed_audiences, effects, path_params)
+
+function official_problems(e::Endpoint, where_::String, widgets::Set{Symbol}, verbs, effects::AbstractDict)
     out = String[]
     length(e.summary) > 90 && push!(out, "$(where_) summary is longer than 90 characters")
     endswith(e.summary, ".") && push!(out, "$(where_) summary should not end with a period")
@@ -126,8 +154,8 @@ function official_problems(e::Endpoint, where_::String, widgets::Set{Symbol}, ve
         isempty(t.auto_key) || t.auto_key in fields ||
             push!(out, "$(where_) auto_key $(t.auto_key) is not a field of $(e.body)")
     end
-    if t.read_only === true && has_side_effects(e)
-        push!(out, "$(where_) tool $(t.name) is marked read_only = true but has side effects (notifies, moves_money, or destructive)")
+    if t.read_only === true && has_side_effects(e; effects)
+        push!(out, "$(where_) tool $(t.name) is marked read_only = true but has side effects (declared effects or destructive)")
     end
     args = tool_arguments(e)
     defaultable = Set{String}(a.name for a in args if a.location in (:query, :body))
@@ -152,11 +180,11 @@ end
 
 """
 The struct types each OpenAPI schema name would stand for, from the bodies and
-responses (other than 204 responses, which have no body) of official
-endpoints. A name is a struct's name without its module or type parameters, so
-two types that share one cannot both be documented.
+responses (other than 204 responses, which have no body) of endpoints in `audiences`.
+A name is a struct's name without its module or type parameters, so two types that
+share one cannot both be documented.
 """
-function schema_names(endpoints::Vector{Endpoint})
+function schema_names(endpoints::Vector{Endpoint}; audiences = (:official,))
     names = Dict{String,Set{Any}}()
     seen = Set{Any}()
     visit(@nospecialize(T)) = begin
@@ -175,7 +203,7 @@ function schema_names(endpoints::Vector{Endpoint})
         end
     end
     for e in endpoints
-        e.audience === :official || continue
+        e.audience in audiences || continue
         e.body === nothing || visit(e.body)
         e.response === nothing || e.status == 204 || visit(e.response)
     end
@@ -224,7 +252,7 @@ function tool_references(text::AbstractString, verbs)
 end
 
 """
-    contract_problems(; bodies, responses, query_params, endpoints) -> Vector{String}
+    contract_problems([spec::Spec;] bodies, responses, query_params, endpoints = ENDPOINTS) -> Vector{String}
 
 Compare what routes really did during a test run with their documentation.
 `bodies` and `responses` are `(method, pattern, type)` records of the request
@@ -262,6 +290,9 @@ function contract_problems(; bodies, responses, query_params,
     end
     return sort!(collect(out))
 end
+
+contract_problems(spec::Spec; bodies, responses, query_params) =
+    contract_problems(; bodies, responses, query_params, endpoints = spec.endpoints)
 
 """
 Whether a value of type `T` fits documented type `D` in JSON: `D` is `T`, `T`
